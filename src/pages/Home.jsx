@@ -31,6 +31,8 @@ const HERO = [
 // The chapter highlights reel (15.3 s, muted). It opens on the hall photo the hero dissolves into,
 // closes into the diamond on black, and then the page scrolls on to the next section.
 const HERO_VIDEO = "/video/hero.mp4";
+// How long the screen stays black between the end of the film and its next play.
+const HOLD_BLACK_MS = 1800;
 
 const clamp01 = (n) => Math.min(Math.max(n, 0), 1);
 const easeInOut = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
@@ -149,6 +151,8 @@ function Hero() {
     const still = prefersReducedMotion();
     let raf = 0;
     let playing = false;
+    let full = false;
+    let inView = true;
     const paint = () => {
       raf = 0;
       const stage = el.querySelector(".hero-sticky");
@@ -185,30 +189,75 @@ function Hero() {
       if (!v) return;
       // Start fetching the film once the diamond is half open, so it's ready when it fills the screen.
       if (t > 0.4 && v.preload !== "auto") v.preload = "auto";
-      if (t > 0.985 && !playing) {
+      full = t > 0.985;
+      // Once the film fills the screen it starts and keeps looping from then on, also while the
+      // frame shrinks back into the diamond; it only pauses while the hero is off screen.
+      if (full && !playing) {
         playing = true;
         v.play().catch(() => {});
         box.classList.add("playing");
-      } else if (t < 0.9 && playing) {
-        playing = false;
-        v.pause();
-        box.classList.remove("playing");
+      } else if (playing && inView && v.paused && !holding && !v.ended) {
+        // A start the browser turned down (still loading, say) is tried again.
+        v.play().catch(() => {});
       }
     };
     const request = () => {
       if (!raf) raf = requestAnimationFrame(paint);
     };
-    // When the film has played through while someone is still watching it, the page moves on
-    // to the next section by itself. (Scrolling back up plays it again from the start.)
+    // The film ends on black. It holds there a moment; after the first play-through, if someone
+    // is still watching, the page moves on to the next section by itself (once). Then the film
+    // starts again from the top and keeps looping behind, with the same pause on black each time.
     const vid = video.current;
+    let movedOn = false;
+    let holding = 0;
+    // The glide starts moving at once and eases to a stop, so it reads as a response, not a lag.
+    const glide = (x) => 1 - Math.pow(1 - x, 3);
     const onEnded = () => {
-      if (!playing) return;
-      const next = el.nextElementSibling;
-      if (!next) return;
-      if (window.__lenis) window.__lenis.scrollTo(next, { duration: 1.6, easing: (x) => (x < 0.5 ? 4 * x * x * x : 1 - (-2 * x + 2) ** 3 / 2) });
-      else next.scrollIntoView({ behavior: "smooth" });
+      clearTimeout(holding);
+      // While the screen holds black, the next sections' photos are fetched and decoded, so the
+      // glide down has nothing left to do but move.
+      if (!movedOn) {
+        let n = el.nextElementSibling;
+        for (let i = 0; n && i < 3; i++, n = n.nextElementSibling) {
+          n.querySelectorAll("img").forEach((img) => {
+            img.loading = "eager";
+            img.decode?.().catch(() => {});
+          });
+        }
+      }
+      holding = setTimeout(() => {
+        holding = 0;
+        // Only while the film still fills the screen: never from further down the page.
+        const r = el.getBoundingClientRect();
+        if (!movedOn && full && r.top <= 1 && r.bottom >= window.innerHeight * 0.9) {
+          movedOn = true;
+          const next = el.nextElementSibling;
+          if (next) {
+            // The film rewinds only once the page has arrived: decoding it during the glide would
+            // cost frames, and the hero is out of sight by then anyway.
+            const rewind = () => (vid.currentTime = 0);
+            if (window.__lenis) window.__lenis.scrollTo(next, { duration: 1.4, easing: glide, onComplete: rewind });
+            else {
+              next.scrollIntoView({ behavior: "smooth" });
+              setTimeout(rewind, 1200);
+            }
+            return;
+          }
+        }
+        vid.currentTime = 0;
+        if (inView) vid.play().catch(() => {});
+      }, HOLD_BLACK_MS);
     };
     vid?.addEventListener("ended", onEnded);
+    const seen = new IntersectionObserver(([e]) => {
+      // Someone who has scrolled past the hero has moved on already: the page never pulls them back.
+      inView = e.isIntersecting;
+      if (!e.isIntersecting) movedOn = movedOn || playing;
+      if (!vid || !playing) return;
+      if (!e.isIntersecting) vid.pause();
+      else if (!holding && !vid.ended) vid.play().catch(() => {});
+    });
+    seen.observe(el);
     paint();
     // The frame grows in with the entrance; keep the photo on it until that settles.
     const settle = setInterval(request, 100);
@@ -221,6 +270,8 @@ function Hero() {
       clearInterval(settle);
       clearTimeout(stop);
       vid?.removeEventListener("ended", onEnded);
+      clearTimeout(holding);
+      seen.disconnect();
       window.removeEventListener("scroll", request);
       window.removeEventListener("resize", request);
     };
